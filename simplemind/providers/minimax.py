@@ -6,7 +6,7 @@ from .openai import OpenAI
 
 
 class _MiniMaxConfig:
-    MODEL_IDS = ("MiniMax-M3.1-Flash", "MiniMax-M3")
+    MODEL_IDS = ("MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M3")
     ENDPOINTS = {
         "global_en": {
             "openai": "https://api.minimax.io/v1",
