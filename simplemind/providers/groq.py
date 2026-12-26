@@ -8,6 +8,7 @@ from ..logging import logger
 from ..settings import settings
 from ._base import BaseProvider
 from ._base_tools import BaseTool
+from .openai import OpenAITool, _complete_with_tools
 
 if TYPE_CHECKING:
     from ..models import Conversation, Message
@@ -15,77 +16,9 @@ if TYPE_CHECKING:
 T = TypeVar("T", bound=BaseModel)
 
 
-class GroqTool(BaseTool):
-    def get_response_schema(self):
-        assert self.is_executed, f"Tool {self.name} was not executed."
-        assert isinstance(
-            self.tool_id, str
-        ), f"Expected str for `tool_id` got {self.tool_id!r}"
+class GroqTool(OpenAITool):
+    """Groq uses the Chat Completions tool message format."""
 
-        return {
-            "role": "tool",
-            "tool_call_id": self.tool_id,
-            "content": self.function_result,
-        }
-
-    @logger
-    def handle(self, response, messages) -> None:
-        """Handle the tool execution result from an API response."""
-        tool_used = False
-
-        # Get the message from the response
-        assistant_message = response.choices[0].message
-
-        # Check if there's a tool call
-        if assistant_message.tool_calls:
-            tool_call = assistant_message.tool_calls[
-                0
-            ]  # Get the first tool call
-            if tool_call.function.name == self.name:
-                # Execute the function
-                import json
-
-                function_args = json.loads(tool_call.function.arguments)
-                self.function_result = str(self.raw_func(**function_args))
-                self.tool_id = tool_call.id
-                tool_used = True
-
-                # Add assistant's message with tool call
-                messages.append(
-                    {
-                        "role": "assistant",
-                        "content": None,
-                        "tool_calls": [
-                            {
-                                "id": tool_call.id,
-                                "type": "function",
-                                "function": {
-                                    "name": tool_call.function.name,
-                                    "arguments": tool_call.function.arguments,
-                                },
-                            }
-                        ],
-                    }
-                )
-
-            if tool_used:
-                # Add tool response message
-                messages.append(self.get_response_schema())
-
-    def get_input_schema(self):
-        return {
-            "type": "function",
-            "function": {
-                "name": self.name,
-                "description": self.description,
-                "parameters": {
-                    "type": "object",
-                    "properties": self.get_properties_schema(),
-                    "required": self.required,
-                    "additionalProperties": False,
-                },
-            },
-        }
 
 class Groq(BaseProvider):
     NAME = "groq"
@@ -148,22 +81,9 @@ class Groq(BaseProvider):
         if tools_config:
             request_kwargs["tools"] = tools_config
 
-        # Make initial API call
-        response = self.client.chat.completions.create(**request_kwargs)
-
-        # Handle tool responses if needed
-        while response.choices[0].message.tool_calls:
-            print(response)
-            # Handle each tool call
-            for tool in converted_tools:
-                tool.handle(response, formatted_messages)
-                if tool.is_executed():
-                    # Make another API call with the updated messages
-                    response = self.client.chat.completions.create(
-                        **request_kwargs
-                    )
-                    tool.reset_result()
-
+        response = _complete_with_tools(
+            self.client.chat.completions.create, request_kwargs, converted_tools
+        )
         final_message = response.choices[0].message.content
 
         return Message(

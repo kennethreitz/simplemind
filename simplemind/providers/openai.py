@@ -1,3 +1,4 @@
+import json
 from functools import cached_property
 from typing import TYPE_CHECKING, Callable, Iterator, Type, TypeVar
 
@@ -17,7 +18,7 @@ T = TypeVar("T", bound=BaseModel)
 
 class OpenAITool(BaseTool):
     def get_response_schema(self):
-        assert self.is_executed, f"Tool {self.name} was not executed."
+        assert self.is_executed(), f"Tool {self.name} was not executed."
         assert isinstance(
             self.tool_id, str
         ), f"Expected str for `tool_id` got {self.tool_id!r}"
@@ -30,45 +31,13 @@ class OpenAITool(BaseTool):
 
     @logger
     def handle(self, response, messages) -> None:
-        """Handle the tool execution result from an API response."""
-        tool_used = False
-
-        # Get the message from the response
-        assistant_message = response.choices[0].message
-
-        # Check if there's a tool call
-        if assistant_message.tool_calls:
-            tool_call = assistant_message.tool_calls[0]  # Get the first tool call
-            if tool_call.function.name == self.name:
-                # Execute the function
-                import json
-
-                function_args = json.loads(tool_call.function.arguments)
-                self.function_result = str(self.raw_func(**function_args))
-                self.tool_id = tool_call.id
-                tool_used = True
-
-                # Add assistant's message with tool call
-                messages.append(
-                    {
-                        "role": "assistant",
-                        "content": None,
-                        "tool_calls": [
-                            {
-                                "id": tool_call.id,
-                                "type": "function",
-                                "function": {
-                                    "name": tool_call.function.name,
-                                    "arguments": tool_call.function.arguments,
-                                },
-                            }
-                        ],
-                    }
-                )
-
-            if tool_used:
-                # Add tool response message
-                messages.append(self.get_response_schema())
+        """Handle calls to this tool when invoked on its own."""
+        message = response.choices[0].message
+        calls = [
+            call for call in message.tool_calls or [] if call.function.name == self.name
+        ]
+        if calls:
+            _append_tool_turn(messages, message.content, calls, {self.name: self})
 
     def get_input_schema(self):
         return {
@@ -84,6 +53,55 @@ class OpenAITool(BaseTool):
                 },
             },
         }
+
+
+def _append_tool_turn(messages, content, calls, tools_by_name):
+    """Keep one assistant message and one ordered result per call ID."""
+    tool_calls = []
+    pending = []
+    for call in calls:
+        if call.function.name not in tools_by_name:
+            raise ValueError(f"Unknown tool: {call.function.name}")
+        args = json.loads(call.function.arguments)
+        if not isinstance(args, dict):
+            raise TypeError(f"Expected an object for {call.function.name} arguments")
+        pending.append((tools_by_name[call.function.name], call.id, args))
+        tool_calls.append(
+            {
+                "id": call.id,
+                "type": "function",
+                "function": {
+                    "name": call.function.name,
+                    "arguments": call.function.arguments,
+                },
+            }
+        )
+
+    messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
+    for tool, call_id, args in pending:
+        tool.function_result = str(tool(**args))
+        tool.tool_id = call_id
+        messages.append(tool.get_response_schema())
+
+
+def _complete_with_tools(create, request_kwargs, tools):
+    tools_by_name = {tool.name: tool for tool in tools}
+    while True:
+        response = create(**request_kwargs)
+        message = response.choices[0].message
+        if not message.tool_calls:
+            return response
+
+        try:
+            _append_tool_turn(
+                request_kwargs["messages"],
+                message.content,
+                message.tool_calls,
+                tools_by_name,
+            )
+        finally:
+            for tool in tools:
+                tool.reset_result()
 
 
 class OpenAI(BaseProvider):
@@ -146,19 +164,9 @@ class OpenAI(BaseProvider):
         if tools_config:
             request_kwargs["tools"] = tools_config
 
-        # Make initial API call
-        response = self.client.chat.completions.create(**request_kwargs)
-
-        # Handle tool responses if needed
-        while response.choices[0].message.tool_calls:
-            # Handle each tool call
-            for tool in converted_tools:
-                tool.handle(response, formatted_messages)
-                if tool.is_executed():
-                    # Make another API call with the updated messages
-                    response = self.client.chat.completions.create(**request_kwargs)
-                    tool.reset_result()
-
+        response = _complete_with_tools(
+            self.client.chat.completions.create, request_kwargs, converted_tools
+        )
         final_message = response.choices[0].message.content
 
         return Message(
